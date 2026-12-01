@@ -6,7 +6,7 @@ $c = client_boot();
 $pdo = $c['pdo'];
 
 $clientAction = posted_string('action');
-if (!$c['dbError'] && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && in_array($clientAction, ['cancel', 'confirm_pickup'], true)) {
+if (!$c['dbError'] && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && $clientAction === 'cancel') {
     $id = filter_var(posted_string('appointment_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
     try {
         if (!csrf_valid(posted_string('csrf')) || $id === false) {
@@ -14,71 +14,6 @@ if (!$c['dbError'] && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && in_arr
         }
 
         $pdo->beginTransaction();
-        if ($clientAction === 'confirm_pickup') {
-            $pickupStatement = $pdo->prepare(
-                "SELECT a.appointment_id, a.pickup_ready_at, a.picked_up_at, p.pet_name,
-                        EXISTS(
-                            SELECT 1 FROM AppointmentServices aps
-                            JOIN Services s ON s.service_id = aps.service_id
-                            WHERE aps.appointment_id = a.appointment_id
-                              AND s.service_category = 'Grooming & Hygiene'
-                        ) AS has_grooming_services,
-                        EXISTS(
-                            SELECT 1 FROM AppointmentServices aps
-                            JOIN Services s ON s.service_id = aps.service_id
-                            WHERE aps.appointment_id = a.appointment_id
-                              AND s.service_category <> 'Grooming & Hygiene'
-                        ) AS has_other_services
-                 FROM Appointments a
-                 JOIN Pets p ON p.pet_id = a.pet_id
-                 WHERE a.appointment_id = ? AND p.owner_id = ?
-                   AND a.pickup_ready_at IS NOT NULL AND a.picked_up_at IS NULL
-                   AND a.status NOT IN ('Cancelled','Rejected')
-                   AND EXISTS(
-                       SELECT 1 FROM AppointmentServices aps
-                       JOIN Services s ON s.service_id = aps.service_id
-                       WHERE aps.appointment_id = a.appointment_id
-                         AND s.service_category = 'Grooming & Hygiene'
-                   )
-                 FOR UPDATE"
-            );
-            $pickupStatement->execute([(int) $id, (int) $c['ownerId']]);
-            $appointment = $pickupStatement->fetch();
-            if (!$appointment || !(int) $appointment['has_grooming_services']) {
-                throw new InvalidArgumentException('This appointment is not awaiting pickup or was already confirmed.');
-            }
-
-            $pickupUpdate = (int) $appointment['has_other_services']
-                ? $pdo->prepare(
-                    "UPDATE Appointments SET picked_up_at = NOW()
-                     WHERE appointment_id = ? AND pickup_ready_at IS NOT NULL AND picked_up_at IS NULL
-                       AND EXISTS(
-                           SELECT 1 FROM AppointmentServices aps
-                           JOIN Services s ON s.service_id = aps.service_id
-                           WHERE aps.appointment_id = Appointments.appointment_id
-                             AND s.service_category = 'Grooming & Hygiene'
-                       )"
-                )
-                : $pdo->prepare(
-                    "UPDATE Appointments SET picked_up_at = NOW(), status = 'Complete'
-                     WHERE appointment_id = ? AND pickup_ready_at IS NOT NULL AND picked_up_at IS NULL
-                       AND EXISTS(
-                           SELECT 1 FROM AppointmentServices aps
-                           JOIN Services s ON s.service_id = aps.service_id
-                           WHERE aps.appointment_id = Appointments.appointment_id
-                             AND s.service_category = 'Grooming & Hygiene'
-                       )"
-                );
-            $pickupUpdate->execute([(int) $id]);
-            if ($pickupUpdate->rowCount() !== 1) {
-                throw new InvalidArgumentException('Pickup was already confirmed for this appointment.');
-            }
-            audit_log_record($pdo, (int) $c['userId'], 'appointment.picked_up', 'appointment', (int) $id, 'Pickup confirmed by pet owner.');
-            $pdo->commit();
-            header('Location: appointments.php?ok=picked_up');
-            exit;
-        }
-
         $appointmentStatement = $pdo->prepare(
             "SELECT a.appointment_id, a.vet_id, a.status, p.owner_id, p.pet_name
              FROM Appointments a
@@ -137,7 +72,7 @@ if (!$c['dbError'] && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && in_arr
             $pdo->rollBack();
         }
         error_log('Client appointment action failed: ' . $ex->getMessage());
-        header('Location: appointments.php?error=' . ($clientAction === 'confirm_pickup' ? 'pickup_failed' : 'cancel_failed'));
+        header('Location: appointments.php?error=cancel_failed');
     }
     exit;
 }
@@ -161,8 +96,6 @@ client_header($c, 'Appointments', 'Keep upcoming visits and appointment history 
       .appointment-services-dialog p{max-height:55vh;margin:0 0 1rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
       .appointment-services-dialog form{display:flex;justify-content:flex-end}
     </style>
-        <?php if (($_GET['ok'] ?? '') === 'picked_up'): ?><div class="notice success" role="status">Pickup confirmed. The grooming appointment is now in Past appointments.</div><?php endif; ?>
-        <?php if (($_GET['error'] ?? '') === 'pickup_failed'): ?><div class="notice error" role="alert">Pickup could not be confirmed. Refresh the page and try again.</div><?php endif; ?>
         <section class="panel appointment-panel">
           <div class="panel-header"><h2>Upcoming veterinary appointments</h2><span class="data-count"><?= count($upcomingVeterinary) ?> visits</span></div>
           <div class="panel-body appointment-panel-body">

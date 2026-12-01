@@ -51,7 +51,7 @@ client_header($c, 'Billing', 'Charges, payments and balances', 'billing');
                     <?php endforeach; ?>
                     <tr class="empty-row" id="balance-empty" data-search-empty hidden><td colspan="6"><div class="empty-state-box"><strong>No visits match your search</strong><small>Try another pet, service or date.</small></div></td></tr>
                   <?php else: ?>
-                    <tr class="appointment-empty-row"><td colspan="6"><div class="appointment-empty-state"><strong>You’re all paid up</strong><span>New balances appear here after a completed visit.</span></div></td></tr>
+                    <tr class="appointment-empty-row"><td colspan="6"><div class="appointment-empty-state"><strong>You’re all paid up</strong><span>Grooming balances appear when the groomer marks a session done; other visit balances appear after completion.</span></div></td></tr>
                   <?php endif; ?>
                 </tbody>
               </table>

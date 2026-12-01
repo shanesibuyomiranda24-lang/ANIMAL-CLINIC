@@ -3,6 +3,18 @@ require_once __DIR__ . '/../includes/role_layout.php';
 require_role(['staff']);
 
 $pdo = db();
+$accountStatement = $pdo->prepare(
+    "SELECT s.`role`
+     FROM Users u
+     JOIN Staff s ON s.staff_id = u.staff_id
+     WHERE u.user_id = ? AND u.`role` = 'staff' AND u.status = 'active'"
+);
+$accountStatement->execute([(int) $_SESSION['user_id']]);
+$staffPosition = $accountStatement->fetchColumn();
+if ($staffPosition === 'Groomer') {
+    http_response_code(403);
+    exit('Billing is not available for groomer accounts.');
+}
 $error = '';
 $success = '';
 $receiptId = 0;
@@ -332,13 +344,13 @@ role_render('staff', ['billing'], 'Billing', 'Generate invoices, record payments
       <?php endif; ?>
     </section>
 
-    <section class="panel">
+    <section class="panel payment-history-panel">
       <div class="panel-header"><h2>Payment history</h2><span class="data-count">Latest <?= count($payments) ?> payments</span></div>
       <?php if ($payments): ?>
         <div class="panel-body"><label class="field" style="max-width:420px">Search payments<input id="payment-search" type="search" placeholder="Search receipt, invoice, pet or method"></label></div>
-        <div class="table-wrap data-table-card">
-          <table class="records-table">
-            <colgroup><col style="width:13%"><col style="width:16%"><col style="width:21%"><col style="width:12%"><col style="width:14%"><col style="width:10%"><col style="width:9%"><col></colgroup>
+        <div class="table-wrap data-table-card payment-history-table-wrap">
+          <table class="records-table billing-payments-table">
+            <colgroup><col style="width:145px"><col style="width:180px"><col style="width:220px"><col style="width:140px"><col style="width:155px"><col style="width:125px"><col style="width:115px"><col style="width:200px"></colgroup>
             <thead><tr><th>Receipt</th><th>Date</th><th>Client / Pet</th><th>Invoice</th><th>Method</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
             <tbody>
               <?php foreach ($payments as $index => $payment): ?>
@@ -368,9 +380,9 @@ role_render('staff', ['billing'], 'Billing', 'Generate invoices, record payments
           </table>
         </div>
       <?php else: ?>
-        <div class="table-wrap data-table-card">
-          <table class="records-table">
-            <colgroup><col style="width:13%"><col style="width:16%"><col style="width:21%"><col style="width:12%"><col style="width:14%"><col style="width:10%"><col style="width:9%"><col></colgroup>
+        <div class="table-wrap data-table-card payment-history-table-wrap">
+          <table class="records-table billing-payments-table">
+            <colgroup><col style="width:145px"><col style="width:180px"><col style="width:220px"><col style="width:140px"><col style="width:155px"><col style="width:125px"><col style="width:115px"><col style="width:200px"></colgroup>
             <thead><tr><th>Receipt</th><th>Date</th><th>Client / Pet</th><th>Invoice</th><th>Method</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
             <tbody><tr class="empty-row"><td colspan="8"><div class="empty"><strong>No payments have been recorded</strong></div></td></tr></tbody>
           </table>
@@ -426,6 +438,12 @@ role_render('staff', ['billing'], 'Billing', 'Generate invoices, record payments
       .dialog-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
       .dialog-close{width:34px;height:34px;padding:0;color:#fff;background:transparent;border:1px solid rgba(255,255,255,.55);border-radius:8px;font-size:1.35rem;line-height:1;cursor:pointer}
       .dialog-close:hover{background:rgba(255,255,255,.15)}
+      body.role-app .payment-history-table-wrap > .billing-payments-table{min-width:1280px;table-layout:fixed}
+      .billing-payments-table th:last-child{position:sticky;right:0;z-index:4;width:200px;min-width:200px;background:linear-gradient(180deg,#e4f1fb,#cfe5f5)}
+      .billing-payments-table tbody tr[data-payment-row] td:last-child{position:sticky;right:0;z-index:2;width:200px;min-width:200px;background:#fff;box-shadow:-8px 0 12px -10px rgba(0,46,74,.4)}
+      .billing-payments-table tbody tr[data-payment-row]:nth-child(even) td:last-child,
+      .billing-payments-table tbody tr[data-payment-row].alt td:last-child{background:#f0f6fd}
+      .billing-payments-table tbody tr[data-payment-row]:hover td:last-child{background:#e6f1fb}
       @media(max-width:600px){.records-table{min-width:760px}}
     </style>
     <script>

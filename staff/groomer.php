@@ -25,74 +25,24 @@ $currentGroomerStatement->execute([$userId]);
 $currentGroomer = $currentGroomerStatement->fetch();
 $currentGroomerId = (int) ($currentGroomer['groomer_id'] ?? 0);
 $error = '';
-$success = (($_GET['ready'] ?? '') === '1')
+$success = (($_GET['picked_up'] ?? '') === '1')
+  ? 'Pickup confirmed and the grooming appointment was completed.'
+  : ((($_GET['ready'] ?? '') === '1')
   ? 'The pet is ready for pickup and the owner has been notified.'
   : ((($_GET['started'] ?? '') === '1')
     ? 'The grooming session has started.'
-    : ((($_GET['assigned'] ?? '') === '1')
-      ? 'The groomer assignment was saved.'
-      : ((($_GET['added'] ?? '') === '1') ? 'The groomer was added to the roster.' : '')));
+    : ((($_GET['added'] ?? '') === '1') ? 'The groomer was added to the roster.' : '')));
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     if (!csrf_valid(posted_string('csrf'))) {
         $error = 'Your session expired. Reload the page and try again.';
     } elseif (posted_string('action') === 'add_groomer') {
-      $contactNumber = trim(posted_string('contact_number'));
-      if ($isGroomerAccount) {
-        $error = 'Ask clinic staff to link your groomer profile.';
-      } elseif ($currentGroomerId > 0) {
-        $error = 'Your staff account already has a groomer profile.';
-      } elseif (mb_strlen($contactNumber) > 20) {
-        $error = 'The contact number must be 20 characters or fewer.';
-      } else {
-        try {
-          $fullName = (string) ($_SESSION['full_name'] ?? '');
-          $accountStatement = $pdo->prepare(
-              "SELECT u.full_name FROM Users u
-               JOIN Staff s ON s.staff_id = u.staff_id
-               WHERE u.user_id = ? AND u.`role` = 'staff' AND u.status = 'active'"
-          );
-          $accountStatement->execute([$userId]);
-          $fullName = (string) $accountStatement->fetchColumn();
-          if ($fullName === '') {
-            throw new InvalidArgumentException('An active staff account is required to create a groomer profile.');
-          }
-          $pdo->beginTransaction();
-          $accountStatement = $pdo->prepare(
-              'SELECT groomer_id FROM Groomers WHERE user_id IS NULL AND full_name = ? LIMIT 1 FOR UPDATE'
-          );
-          $accountStatement->execute([$fullName]);
-          $unlinkedGroomerId = (int) $accountStatement->fetchColumn();
-          if ($unlinkedGroomerId > 0) {
-            $pdo->prepare('UPDATE Groomers SET user_id = ?, contact_number = ? WHERE groomer_id = ? AND user_id IS NULL')
-                ->execute([$userId, $contactNumber !== '' ? $contactNumber : null, $unlinkedGroomerId]);
-          } else {
-            $pdo->prepare('INSERT INTO Groomers (user_id, full_name, contact_number) VALUES (?, ?, ?)')
-                ->execute([$userId, $fullName, $contactNumber !== '' ? $contactNumber : null]);
-          }
-          $pdo->commit();
-          header('Location: groomer.php?added=1');
-          exit;
-        } catch (InvalidArgumentException $exception) {
-          if ($pdo->inTransaction()) {
-            $pdo->rollBack();
-          }
-          $error = $exception->getMessage();
-        } catch (Throwable $exception) {
-          if ($pdo->inTransaction()) {
-            $pdo->rollBack();
-          }
-          error_log('Groomer profile creation failed: ' . $exception->getMessage());
-          $error = 'The groomer could not be added. Please try again.';
-        }
-      }
+      $error = 'Groomer profile creation is only managed by clinic staff administration.';
     } elseif (
-        ($isGroomerAccount && !in_array(posted_string('action'), ['start_grooming', 'mark_ready'], true))
-        || (!$isGroomerAccount && !in_array(posted_string('action'), ['mark_ready', 'assign_groomer'], true))
+        ($isGroomerAccount && !in_array(posted_string('action'), ['start_grooming', 'mark_ready', 'confirm_pickup'], true))
+        || (!$isGroomerAccount && posted_string('action') !== 'mark_ready')
     ) {
-        $error = $isGroomerAccount && posted_string('action') === 'assign_groomer'
-            ? 'Groomers cannot assign or change groomer assignments.'
-            : 'Choose a valid grooming action.';
+        $error = 'Choose a valid grooming action.';
     } else {
         $appointmentId = filter_var(posted_string('appointment_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         if ($appointmentId === false) {
@@ -147,33 +97,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                   }
                 }
 
-                if (posted_string('action') === 'assign_groomer') {
-                  if ($appointment['pickup_ready_at'] !== null || $appointment['picked_up_at'] !== null
-                    || in_array($appointment['status'], ['Cancelled', 'Rejected'], true)) {
-                    throw new InvalidArgumentException('A groomer cannot be assigned to a cancelled, pickup-ready, or picked-up appointment.');
-                  }
-                  $groomerId = filter_var(posted_string('groomer_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-                  if ($groomerId === false) {
-                    throw new InvalidArgumentException('Choose an available groomer.');
-                  }
-                  $groomerStatement = $pdo->prepare('SELECT groomer_id FROM Groomers WHERE groomer_id = ? AND is_available = 1');
-                  $groomerStatement->execute([(int) $groomerId]);
-                  if (!$groomerStatement->fetchColumn()) {
-                    throw new InvalidArgumentException('That groomer is not available. Refresh and choose another groomer.');
-                  }
-                  $pdo->prepare(
-                    "UPDATE AppointmentServices aps
-                     JOIN Services s ON s.service_id = aps.service_id
-                     SET aps.groomer_id = ?
-                     WHERE aps.appointment_id = ?
-                       AND s.service_category = 'Grooming & Hygiene'"
-                  )->execute([(int) $groomerId, (int) $appointmentId]);
-                  role_log($pdo, $userId, 'grooming.groomer_assigned', 'appointment', (int) $appointmentId, 'Groomer assigned to grooming services');
-                  $pdo->commit();
-                  header('Location: groomer.php?assigned=1');
-                  exit;
-                }
-
                 if (posted_string('action') === 'start_grooming') {
                   if (!$isGroomerAccount || $appointment['status'] !== 'Check-in'
                     || substr((string) $appointment['appointment_date'], 0, 10) !== date('Y-m-d')) {
@@ -198,12 +121,48 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                   exit;
                 }
 
+                if (posted_string('action') === 'confirm_pickup') {
+                  if (!$isGroomerAccount || $appointment['pickup_ready_at'] === null
+                    || $appointment['picked_up_at'] !== null
+                    || in_array($appointment['status'], ['Cancelled', 'Rejected'], true)) {
+                    throw new InvalidArgumentException('This appointment is not awaiting pickup confirmation.');
+                  }
+                  $otherServicesStatement = $pdo->prepare(
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM AppointmentServices aps
+                        JOIN Services s ON s.service_id = aps.service_id
+                        WHERE aps.appointment_id = ?
+                          AND s.service_category <> 'Grooming & Hygiene'
+                    )"
+                  );
+                  $otherServicesStatement->execute([(int) $appointmentId]);
+                  $hasOtherServices = (bool) $otherServicesStatement->fetchColumn();
+                  $pickupUpdate = $hasOtherServices
+                    ? $pdo->prepare(
+                        'UPDATE Appointments SET picked_up_at = NOW()
+                         WHERE appointment_id = ? AND pickup_ready_at IS NOT NULL AND picked_up_at IS NULL'
+                    )
+                    : $pdo->prepare(
+                        "UPDATE Appointments SET picked_up_at = NOW(), status = 'Complete'
+                         WHERE appointment_id = ? AND pickup_ready_at IS NOT NULL AND picked_up_at IS NULL"
+                    );
+                  $pickupUpdate->execute([(int) $appointmentId]);
+                  if ($pickupUpdate->rowCount() !== 1) {
+                    throw new InvalidArgumentException('Pickup was already confirmed for this appointment.');
+                  }
+                  role_log($pdo, $userId, 'grooming.pickup_confirmed', 'appointment', (int) $appointmentId, 'Groomer confirmed pet pickup');
+                  $pdo->commit();
+                  header('Location: groomer.php?picked_up=1');
+                  exit;
+                }
+
                 if ($appointment['pickup_ready_at'] !== null || $appointment['picked_up_at'] !== null) {
                   throw new InvalidArgumentException('This pet is already marked ready for pickup.');
                 }
                 if (!in_array($appointment['status'], ['Check-in', 'Waiting', 'In Consultation', 'Complete'], true)
                   || $appointment['appointment_date'] > date('Y-m-d H:i:s')) {
-                  throw new InvalidArgumentException('Only a checked-in grooming appointment can be marked ready after its appointment time.');
+                  throw new InvalidArgumentException('This grooming appointment cannot be marked ready yet.');
                 }
 
                 $pdo->prepare(
@@ -248,17 +207,6 @@ $serviceStatement = $pdo->prepare(
 );
 $serviceStatement->execute();
 $services = $serviceStatement->fetchAll();
-$groomerStatement = $pdo->query(
-  "SELECT g.groomer_id, g.user_id, g.full_name, u.full_name AS account_name,
-      (COALESCE(s.can_manage_groomer_schedules, 0) = 1 OR s.`role` = 'Groomer') AS has_schedule_access
-   FROM Groomers g
-   LEFT JOIN Users u ON u.user_id = g.user_id
-   LEFT JOIN Staff s ON s.staff_id = u.staff_id
-   WHERE g.is_available = 1
-   ORDER BY g.full_name"
-);
-$groomers = $groomerStatement->fetchAll();
-
 $appointmentFilter = '';
 $appointmentParameters = [];
 if ($isGroomerAccount) {
@@ -270,7 +218,8 @@ if ($isGroomerAccount) {
         WHERE assigned_aps.appointment_id = a.appointment_id
           AND assigned_aps.groomer_id = ?
           AND assigned_service.service_category = 'Grooming & Hygiene'
-    )";
+    )
+    AND a.picked_up_at IS NULL";
     $appointmentParameters[] = $currentGroomerId;
   } else {
     $appointmentFilter = 'AND 1 = 0';
@@ -287,11 +236,6 @@ $appointmentStatement = $pdo->prepare(
                JOIN Groomers g ON g.groomer_id = aps.groomer_id
               WHERE aps.appointment_id = a.appointment_id
               AND s.service_category = 'Grooming & Hygiene') AS groomer_names,
-            (SELECT CASE WHEN MIN(aps.groomer_id) = MAX(aps.groomer_id) THEN MAX(aps.groomer_id) ELSE NULL END
-               FROM AppointmentServices aps
-               JOIN Services s ON s.service_id = aps.service_id
-              WHERE aps.appointment_id = a.appointment_id
-              AND s.service_category = 'Grooming & Hygiene') AS assigned_groomer_id,
             (SELECT GROUP_CONCAT(s.service_name ORDER BY s.service_name SEPARATOR ', ')
                FROM AppointmentServices aps
                JOIN Services s ON s.service_id = aps.service_id
@@ -306,8 +250,10 @@ $appointmentStatement = $pdo->prepare(
            SELECT 1
            FROM AppointmentServices aps
            JOIN Services s ON s.service_id = aps.service_id
+           JOIN Groomers g ON g.groomer_id = aps.groomer_id
            WHERE aps.appointment_id = a.appointment_id
              AND s.service_category = 'Grooming & Hygiene'
+             AND aps.groomer_id IS NOT NULL
        )
      ORDER BY (a.appointment_date >= CURRENT_DATE) DESC,
               CASE WHEN a.appointment_date >= CURRENT_DATE THEN a.appointment_date END ASC,
@@ -330,7 +276,7 @@ foreach ($appointments as $appointment) {
 $groomerMenuActive = $isGroomerAccount ? ['appointments'] : ['grooming'];
 $pageTitle = $isGroomerAccount ? 'Appointments' : 'Grooming';
 $pageSubtitle = $isGroomerAccount ? 'Your assigned grooming appointments' : 'Manage grooming services and let owners know when pets are ready';
-role_render('staff', $groomerMenuActive, $pageTitle, $pageSubtitle, function (array $context) use ($services, $appointments, $groomers, $currentGroomer, $currentGroomerId, $readyCount, $waitingCount, $error, $success, $isGroomerAccount): void {
+role_render('staff', $groomerMenuActive, $pageTitle, $pageSubtitle, function (array $context) use ($services, $appointments, $currentGroomer, $currentGroomerId, $readyCount, $waitingCount, $error, $success, $isGroomerAccount): void {
     ?>
     <style>
       .groomer-pet-cell{min-width:150px;white-space:nowrap}
@@ -357,19 +303,6 @@ role_render('staff', $groomerMenuActive, $pageTitle, $pageSubtitle, function (ar
       <div id="my-grooming-schedule">
         <?php $GLOBALS['groomer_schedule_embedded'] = true; require __DIR__ . '/groomer_schedule.php'; unset($GLOBALS['groomer_schedule_embedded']); ?>
       </div>
-    <?php elseif (!$isGroomerAccount): ?>
-      <section class="panel">
-        <div class="panel-header"><h2>Your groomer profile</h2><span class="data-count">Not set up</span></div>
-        <div class="panel-body">
-          <p class="hint">This staff login is not linked to a groomer profile yet. Create a profile for your own account to request hours or be assigned to appointments.</p>
-          <form method="post" class="groomer-roster-form">
-            <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
-            <input type="hidden" name="action" value="add_groomer">
-            <label class="field">Your contact number<input type="tel" name="contact_number" maxlength="20"></label>
-            <button class="button" type="submit">Create my groomer profile</button>
-          </form>
-        </div>
-      </section>
     <?php endif; ?>
 
     <?php if (!$isGroomerAccount): ?><section class="panel">
@@ -461,14 +394,18 @@ role_render('staff', $groomerMenuActive, $pageTitle, $pageSubtitle, function (ar
                         <span class="status complete">Picked up</span>
                         <small><?= e(date('M j, g:i A', strtotime((string) $appointment['picked_up_at']))) ?></small>
                       <?php elseif ($pickupReady): ?>
-                        <span class="status pickup-ready-status">Ready for pickup</span>
-                        <small><?= e(date('M j, g:i A', strtotime((string) $appointment['pickup_ready_at']))) ?></small>
+                        <form method="post">
+                          <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
+                          <input type="hidden" name="action" value="confirm_pickup">
+                          <input type="hidden" name="appointment_id" value="<?= (int) $appointment['appointment_id'] ?>">
+                          <button class="button secondary small" type="submit">Confirm pickup</button>
+                        </form>
                       <?php elseif ($canMarkReady): ?>
                         <form method="post">
                           <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
                           <input type="hidden" name="action" value="mark_ready">
                           <input type="hidden" name="appointment_id" value="<?= (int) $appointment['appointment_id'] ?>">
-                          <button class="button small" type="submit">Mark ready</button>
+                          <button class="button small" type="submit">Done</button>
                         </form>
                       <?php endif; ?>
                     </div>
@@ -532,24 +469,7 @@ role_render('staff', $groomerMenuActive, $pageTitle, $pageSubtitle, function (ar
                   <td data-label="Services"><?= e($appointment['service_names'] ?: '—') ?></td>
                   <td data-label="Groomer">
                     <?php if (!empty($appointment['groomer_names'])): ?><strong><?= e($appointment['groomer_names']) ?></strong><?php else: ?><span class="hint">Not assigned</span><?php endif; ?>
-                    <?php if ($groomers && !$pickupReady && !$pickedUp): ?>
-                      <form method="post">
-                        <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
-                        <input type="hidden" name="action" value="assign_groomer">
-                        <input type="hidden" name="appointment_id" value="<?= (int) $appointment['appointment_id'] ?>">
-                        <label class="field">Assign groomer
-                          <select name="groomer_id" required>
-                            <option value="">Choose groomer</option>
-                            <?php foreach ($groomers as $groomer): ?>
-                              <option value="<?= (int) $groomer['groomer_id'] ?>" <?= (string) ($appointment['assigned_groomer_id'] ?? '') === (string) $groomer['groomer_id'] ? 'selected' : '' ?>><?= e($groomer['full_name']) ?></option>
-                            <?php endforeach; ?>
-                          </select>
-                        </label>
-                        <button class="button secondary small" type="submit">Save</button>
-                      </form>
-                    <?php elseif (!$groomers && !$pickupReady && !$pickedUp): ?>
-                      <small class="hint">No available groomers are set up.</small>
-                    <?php endif; ?>
+                    <?php if (empty($appointment['groomer_names'])): ?><small class="hint">Client bookings use the groomer assigned to the selected schedule.</small><?php endif; ?>
                   </td>
                   <td data-label="Status"><span class="status <?= e(role_status_class($status)) ?>"><?= e($status) ?></span></td>
                   <td data-label="Pickup">

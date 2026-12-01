@@ -122,6 +122,7 @@ function client_upcoming(PDO $pdo, int $owner, int $limit = 20, ?string $service
     $pickupReadyCondition = "(a.pickup_ready_at IS NOT NULL AND a.picked_up_at IS NULL
                               AND a.status NOT IN ('Cancelled','Rejected'))";
     $pickedUpFilter = 'AND a.picked_up_at IS NULL';
+    $orderBy = 'a.appointment_date ASC';
     if ($serviceType === 'grooming') {
         $serviceFilter = "AND EXISTS (
             SELECT 1 FROM AppointmentServices aps
@@ -168,7 +169,7 @@ function client_upcoming(PDO $pdo, int $owner, int $limit = 20, ?string $service
                                   )
                                   $pickedUpFilter
                                   $serviceFilter
-                                  ORDER BY a.appointment_date ASC LIMIT " . (int) $limit, [$owner]);
+                                  ORDER BY $orderBy LIMIT " . (int) $limit, [$owner]);
 }
 
 function client_past(PDO $pdo, int $owner, int $limit = 50, ?string $serviceType = null): array
@@ -227,7 +228,23 @@ function client_unpaid(PDO $pdo, int $owner): array
          LEFT JOIN (SELECT appointment_id, SUM(amount_paid) AS total_paid FROM Payments
                     WHERE payment_status = 'Recorded' GROUP BY appointment_id) pay
               ON pay.appointment_id = a.appointment_id
-         WHERE p.owner_id = ? AND a.status = 'Complete' AND c.total_charged > COALESCE(pay.total_paid,0)
+         WHERE p.owner_id = ?
+           AND (
+               a.status = 'Complete'
+               OR (
+                   a.pickup_ready_at IS NOT NULL
+                   AND a.picked_up_at IS NULL
+                   AND a.status NOT IN ('Cancelled', 'Rejected')
+                   AND EXISTS (
+                       SELECT 1
+                       FROM AppointmentServices grooming_aps
+                       JOIN Services grooming_service ON grooming_service.service_id = grooming_aps.service_id
+                       WHERE grooming_aps.appointment_id = a.appointment_id
+                         AND grooming_service.service_category = 'Grooming & Hygiene'
+                   )
+               )
+           )
+           AND c.total_charged > COALESCE(pay.total_paid,0)
          ORDER BY a.appointment_date DESC", [$owner]);
 }
 
@@ -266,12 +283,12 @@ function appt_table(array $rows, bool $cancel = false, string $tableId = '', str
             : ($serviceType === 'veterinary' ? ($a['veterinary_service_names'] ?? '') : ($a['service_names'] ?? ''));
         $serviceNames = $serviceNames ?: 'To be confirmed';
         $hasGroomingServices = !empty($a['grooming_service_names']);
-        $pickedUp = !$cancel && $serviceType === 'grooming' && $hasGroomingServices && !empty($a['picked_up_at']);
+        $pickedUp = $serviceType === 'grooming' && $hasGroomingServices && !empty($a['picked_up_at']);
         $pickupReady = $serviceType === 'grooming' && $hasGroomingServices && !empty($a['pickup_ready_at']) && empty($a['picked_up_at']);
-        $appointmentTimestamp = strtotime($pickedUp ? $a['picked_up_at'] : $a['appointment_date']);
+        $appointmentTimestamp = strtotime($a['appointment_date']);
         echo '<tr data-search-item><td class="appointment-datetime-cell" data-label="Date &amp; time"><span class="appointment-datetime-date">' . e(date('M j, Y', $appointmentTimestamp))
           . '</span><time datetime="' . e(date('c', $appointmentTimestamp)) . '">' . e(date('g:i A', $appointmentTimestamp)) . '</time>'
-          . ($pickedUp ? '<small class="pickup-ready-time">Picked up</small>' : '') . '</td><td data-label="Pet">' . e($a['pet_name'])
+          . '</td><td data-label="Pet">' . e($a['pet_name'])
           . '</td><td data-label="Service"><span class="appointment-service-preview">' . e($serviceNames) . '</span>'
           . '<button class="button secondary small appointment-service-view-all" type="button" data-view-services="' . e($serviceNames) . '">View all</button></td>'
           . ($showGroomer ? '<td class="appointment-groomer-cell" data-label="Groomer">' . e($a['groomer_names'] ?: 'Not assigned') . '</td>' : '')
@@ -282,7 +299,8 @@ function appt_table(array $rows, bool $cancel = false, string $tableId = '', str
                 : 'Not specified')
             . '</td><td class="col-center" data-label="Status">';
           if ($pickedUp) {
-            echo '<span class="status complete">Complete</span>';
+            echo '<span class="status complete">Picked up</span>';
+            echo '<small class="pickup-ready-time">Confirmed ' . e(date('M j, g:i A', strtotime($a['picked_up_at']))) . '</small>';
           } elseif ($pickupReady) {
             echo '<span class="status pickup-ready-status">Ready for pickup</span>';
             echo '<small class="pickup-ready-services">Services: ' . e($a['grooming_service_names']) . '</small>';
@@ -294,9 +312,7 @@ function appt_table(array $rows, bool $cancel = false, string $tableId = '', str
         if ($cancel) {
             echo '<td class="col-center" data-label="Action">';
             if ($pickupReady) {
-                echo '<form method="post" action="appointments.php" onsubmit="return confirm(\'Confirm that you picked up this pet?\')">'
-                    . '<input type="hidden" name="csrf" value="' . e(csrf_token()) . '"><input type="hidden" name="action" value="confirm_pickup">'
-                    . '<input type="hidden" name="appointment_id" value="' . (int) $a['appointment_id'] . '"><button class="button secondary small pickup-confirm-button" type="submit">Confirm pickup</button></form>';
+                echo '<span class="status pickup-ready-status">Ready for pickup</span>';
             } elseif (in_array($a['status'], ['Pending', 'Scheduled'], true)) {
                 echo '<form method="post" action="appointments.php" onsubmit="return confirm(\'Cancel this appointment?\')">'
                     . '<input type="hidden" name="csrf" value="' . e(csrf_token()) . '"><input type="hidden" name="action" value="cancel">'

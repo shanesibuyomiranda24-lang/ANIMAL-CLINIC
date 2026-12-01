@@ -171,6 +171,17 @@ role_render('staff', ['queue'], 'Patient Queue', 'Manage arrivals and consultati
     $statement = $pdo->prepare(
         "SELECT a.appointment_id, a.appointment_date, a.status, a.updated_at, p.pet_name,
                 v.full_name AS vet_name,
+                (SELECT GROUP_CONCAT(DISTINCT g.full_name ORDER BY g.full_name SEPARATOR ', ')
+                   FROM AppointmentServices aps
+                   JOIN Groomers g ON g.groomer_id = aps.groomer_id
+                   JOIN Services s ON s.service_id = aps.service_id
+                  WHERE aps.appointment_id = a.appointment_id
+                    AND s.service_category = 'Grooming & Hygiene') AS groomer_name,
+                EXISTS (SELECT 1
+                        FROM AppointmentServices aps
+                        JOIN Services s ON s.service_id = aps.service_id
+                        WHERE aps.appointment_id = a.appointment_id
+                          AND s.service_category = 'Grooming & Hygiene') AS is_grooming,
                 EXISTS (SELECT 1 FROM MedicalRecords m
                         WHERE m.appointment_id = a.appointment_id AND m.is_finalized = 1) AS record_finalized,
                 COALESCE(
@@ -194,6 +205,17 @@ role_render('staff', ['queue'], 'Patient Queue', 'Manage arrivals and consultati
     );
     $statement->execute($parameters);
     $rows = $statement->fetchAll();
+    $groomingRows = [];
+    $vetRows = [];
+    foreach ($rows as $row) {
+        if ((int) $row['is_grooming'] === 1) {
+            if (!empty($row['groomer_name'])) {
+                $groomingRows[] = $row;
+            }
+        } else {
+            $vetRows[] = $row;
+        }
+    }
     $hasFilter = $statusFilter !== '' || $filterAppointmentId > 0;
 
     if ($error !== '') {
@@ -224,82 +246,78 @@ role_render('staff', ['queue'], 'Patient Queue', 'Manage arrivals and consultati
       </form>
 
       <div class="pq-body">
-      <?php if ($rows): ?>
-        <div class="pq-table-wrap data-table-card">
-          <table class="pq-table">
-            <colgroup><col class="c-num"><col class="c-time"><col class="c-pet"><col class="c-vet"><col class="c-wait"><col class="c-status"><col class="c-action"></colgroup>
-            <thead>
-              <tr>
-                <th class="pq-col-num">Queue #</th><th>Time</th><th>Pet</th><th>Veterinarian</th><th>Waiting time</th><th>Status</th><th class="pq-col-actions">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              <?php foreach ($rows as $index => $row): ?>
-                <?php
-                $waitingTime = '';
-                $waitClass = '';
-                if (in_array($row['status'], ['Waiting', 'Check-in', 'In Consultation'], true)) {
-                    $minutes = max(0, (int) floor((time() - strtotime((string) $row['waiting_since'])) / 60));
-                    $waitingTime = $minutes >= 60
-                        ? (int) floor($minutes / 60) . 'h ' . ($minutes % 60) . 'm'
-                        : $minutes . ' min';
-                    if ($row['status'] !== 'In Consultation') {
-                        $waitClass = $minutes >= 60 ? ' is-long' : ($minutes >= 30 ? ' is-warn' : '');
+      <?php foreach ([
+          ['title' => 'Veterinary queue', 'rows' => $vetRows, 'provider' => 'Veterinarian', 'is_grooming' => false],
+          ['title' => 'Grooming queue', 'rows' => $groomingRows, 'provider' => 'Groomer', 'is_grooming' => true],
+      ] as $queueGroup): ?>
+        <section class="pq-queue-group">
+          <div class="pq-group-heading"><h3><?= e($queueGroup['title']) ?></h3><span><?= count($queueGroup['rows']) ?> active</span></div>
+          <?php if ($queueGroup['rows']): ?>
+            <div class="pq-table-wrap data-table-card">
+              <table class="pq-table">
+                <colgroup><col class="c-num"><col class="c-time"><col class="c-pet"><col class="c-vet"><col class="c-wait"><col class="c-status"><col class="c-action"></colgroup>
+                <thead>
+                  <tr>
+                    <th class="pq-col-num">Queue #</th><th>Time</th><th>Pet</th><th><?= e($queueGroup['provider']) ?></th><th>Waiting time</th><th>Status</th><th class="pq-col-actions">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <?php foreach ($queueGroup['rows'] as $index => $row): ?>
+                    <?php
+                    $waitingTime = '';
+                    $waitClass = '';
+                    if (in_array($row['status'], ['Waiting', 'Check-in', 'In Consultation'], true)) {
+                        $minutes = max(0, (int) floor((time() - strtotime((string) $row['waiting_since'])) / 60));
+                        $waitingTime = $minutes >= 60
+                            ? (int) floor($minutes / 60) . 'h ' . ($minutes % 60) . 'm'
+                            : $minutes . ' min';
+                        if ($row['status'] !== 'In Consultation') {
+                            $waitClass = $minutes >= 60 ? ' is-long' : ($minutes >= 30 ? ' is-warn' : '');
+                        }
                     }
-                }
-                $initial = mb_strtoupper(mb_substr((string) $row['pet_name'], 0, 1));
-                ?>
-                <tr data-status="<?= e($row['status']) ?>">
-                  <td data-label="Queue #" class="pq-col-num"><span class="pq-num">#<?= $index + 1 ?></span></td>
-                  <td data-label="Time" class="pq-nowrap"><strong class="pq-time"><?= e(date('g:i A', strtotime($row['appointment_date']))) ?></strong></td>
-                  <td data-label="Pet">
-                    <div class="pq-pet"><span class="pq-avatar" aria-hidden="true"><?= e($initial) ?></span><strong class="pq-pet-name"><?= e($row['pet_name']) ?></strong></div>
-                  </td>
-                  <td data-label="Veterinarian"><?= $row['vet_name'] ? e($row['vet_name']) : '<span class="pq-muted">Unassigned</span>' ?></td>
-                  <td data-label="Waiting time">
-                    <?php if ($waitingTime !== ''): ?><span class="pq-wait<?= $waitClass ?>"><?= e($waitingTime) ?></span>
-                    <?php else: ?><span class="pq-muted">Not checked in</span><?php endif; ?>
-                  </td>
-                  <td data-label="Status"><span class="status <?= e(role_status_class($row['status'])) ?>"><?= e($row['status']) ?></span></td>
-                  <td data-label="Action" class="pq-col-actions">
-                    <div class="actions pq-actions">
-                      <?php if ($row['status'] === 'Scheduled'): ?>
-                        <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="checkin"><button class="button small" type="submit">Check in</button></form>
-                      <?php elseif ($row['status'] === 'Check-in'): ?>
-                        <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="wait"><button class="button small secondary" type="submit">Mark waiting</button></form>
-                        <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="consult"><button class="button small" type="submit">Start consultation</button></form>
-                      <?php elseif ($row['status'] === 'Waiting'): ?>
-                        <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="consult"><button class="button small" type="submit">Start consultation</button></form>
-                      <?php elseif ($row['status'] === 'In Consultation' && (int) $row['record_finalized'] === 1): ?>
-                        <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="complete"><button class="button small secondary" type="submit">Mark completed</button></form>
-                      <?php elseif ($row['status'] === 'In Consultation'): ?>
-                        <span class="hint">Awaiting finalized medical record</span>
-                      <?php else: ?>
-                        <span class="hint">No action needed</span>
-                      <?php endif; ?>
-                    </div>
-                  </td>
-                </tr>
-              <?php endforeach; ?>
-            </tbody>
-          </table>
-        </div>
-      <?php else: ?>
-        <div class="pq-table-wrap data-table-card">
-          <table class="pq-table pq-table-empty" aria-hidden="true">
-            <colgroup><col class="c-num"><col class="c-time"><col class="c-pet"><col class="c-vet"><col class="c-wait"><col class="c-status"><col class="c-action"></colgroup>
-            <thead>
-              <tr><th class="pq-col-num">Queue #</th><th>Time</th><th>Pet</th><th>Veterinarian</th><th>Waiting time</th><th>Status</th><th class="pq-col-actions">Action</th></tr>
-            </thead>
-          </table>
-          <div class="pq-empty">
-            <span class="pq-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c0-3.6 3-6 7-6s7 2.4 7 6"/></svg></span>
-            <strong>No active patients</strong>
-            <span><?= $hasFilter ? 'No patients match this filter.' : 'Checked-in patients will appear here.' ?></span>
-            <?php if ($hasFilter): ?><div><a class="button secondary small" href="queue.php">Clear filter</a></div><?php endif; ?>
-          </div>
-        </div>
-      <?php endif; ?>
+                    $initial = mb_strtoupper(mb_substr((string) $row['pet_name'], 0, 1));
+                    $providerName = $queueGroup['is_grooming'] ? $row['groomer_name'] : $row['vet_name'];
+                    ?>
+                    <tr data-status="<?= e($row['status']) ?>">
+                      <td data-label="Queue #" class="pq-col-num"><span class="pq-num">#<?= $index + 1 ?></span></td>
+                      <td data-label="Time" class="pq-nowrap"><strong class="pq-time"><?= e(date('g:i A', strtotime($row['appointment_date']))) ?></strong></td>
+                      <td data-label="Pet">
+                        <div class="pq-pet"><span class="pq-avatar" aria-hidden="true"><?= e($initial) ?></span><strong class="pq-pet-name"><?= e($row['pet_name']) ?></strong></div>
+                      </td>
+                      <td data-label="<?= e($queueGroup['provider']) ?>"><?= $providerName ? e($providerName) : '<span class="pq-muted">Unassigned</span>' ?></td>
+                      <td data-label="Waiting time">
+                        <?php if ($waitingTime !== ''): ?><span class="pq-wait<?= $waitClass ?>"><?= e($waitingTime) ?></span>
+                        <?php else: ?><span class="pq-muted">Not checked in</span><?php endif; ?>
+                      </td>
+                      <td data-label="Status"><span class="status <?= e(role_status_class($row['status'])) ?>"><?= e($row['status']) ?></span></td>
+                      <td data-label="Action" class="pq-col-actions">
+                        <div class="actions pq-actions">
+                          <?php if ($row['status'] === 'Scheduled'): ?>
+                            <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="checkin"><button class="button small" type="submit">Check in</button></form>
+                          <?php elseif ($row['status'] === 'Check-in'): ?>
+                            <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="wait"><button class="button small secondary" type="submit">Mark waiting</button></form>
+                            <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="consult"><button class="button small" type="submit">Start consultation</button></form>
+                          <?php elseif ($row['status'] === 'Waiting'): ?>
+                            <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="consult"><button class="button small" type="submit">Start consultation</button></form>
+                          <?php elseif ($row['status'] === 'In Consultation' && (int) $row['record_finalized'] === 1): ?>
+                            <form method="post"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="appointment_id" value="<?= (int) $row['appointment_id'] ?>"><input type="hidden" name="action" value="complete"><button class="button small secondary" type="submit">Mark completed</button></form>
+                          <?php elseif ($row['status'] === 'In Consultation'): ?>
+                            <span class="hint">Awaiting finalized medical record</span>
+                          <?php else: ?>
+                            <span class="hint">No action needed</span>
+                          <?php endif; ?>
+                        </div>
+                      </td>
+                    </tr>
+                  <?php endforeach; ?>
+                </tbody>
+              </table>
+            </div>
+          <?php else: ?>
+            <div class="pq-empty-group">No active <?= $queueGroup['is_grooming'] ? 'grooming' : 'veterinary' ?> patients.</div>
+          <?php endif; ?>
+        </section>
+      <?php endforeach; ?>
       </div>
     </section>
 
@@ -318,7 +336,13 @@ role_render('staff', ['queue'], 'Patient Queue', 'Manage arrivals and consultati
 
       /* ---------- Body keeps a constant minimum height ---------- */
       .pq-body{padding:18px 24px 24px;display:flex;flex-direction:column;min-height:420px}
-      .pq-body > .pq-table-wrap{width:100%;min-height:420px;margin:0;flex:none;border-radius:12px}
+      .pq-queue-group{width:100%}
+      .pq-queue-group + .pq-queue-group{margin-top:24px}
+      .pq-group-heading{margin:0 0 10px;display:flex;align-items:center;justify-content:space-between;gap:12px;color:#002e4a}
+      .pq-group-heading h3{margin:0;font-size:.98rem}
+      .pq-group-heading span{color:#42637e;font-size:.78rem;font-weight:700}
+      .pq-queue-group .pq-table-wrap{width:100%;margin:0;flex:none;border-radius:12px}
+      .pq-empty-group{padding:22px;color:#56738a;background:#f7fbfe;border:1px dashed #cbdfee;border-radius:12px;font-size:.86rem;text-align:center}
 
       /* ---------- Table ---------- */
       .pq-table-wrap{overflow-x:auto;scrollbar-width:thin;scrollbar-color:#9fc5df #eef6fc}
@@ -366,7 +390,7 @@ role_render('staff', ['queue'], 'Patient Queue', 'Manage arrivals and consultati
       @media(max-width:760px){
         .pq-body{min-height:340px;padding:12px}
         .pq-table-wrap{overflow:visible;padding:12px}
-        .pq-body > .pq-table-wrap{min-height:340px;padding:0}
+        .pq-queue-group .pq-table-wrap{min-height:0;padding:0}
         .pq-table{min-width:0}.pq-table thead,.pq-table-empty{display:none}
         .pq-table,.pq-table tbody,.pq-table tr,.pq-table td{display:block;width:100%}
         .pq-table colgroup{display:none}

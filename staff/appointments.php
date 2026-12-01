@@ -77,8 +77,10 @@ function staff_appointment_filters(array $query): array
         $like = '%' . addcslashes($q, '%_\\') . '%';
         $where .= ' AND (CAST(a.appointment_id AS CHAR) = ? OR p.pet_name LIKE ? OR o.full_name LIKE ? OR v.full_name LIKE ?
                     OR EXISTS (SELECT 1 FROM AppointmentServices xs JOIN Services sx ON sx.service_id = xs.service_id
-                               WHERE xs.appointment_id = a.appointment_id AND sx.service_name LIKE ?))';
-        array_push($params, ltrim($q, '#'), $like, $like, $like, $like);
+                               WHERE xs.appointment_id = a.appointment_id AND sx.service_name LIKE ?)
+                    OR EXISTS (SELECT 1 FROM AppointmentServices xg JOIN Groomers gx ON gx.groomer_id = xg.groomer_id
+                               WHERE xg.appointment_id = a.appointment_id AND gx.full_name LIKE ?))';
+        array_push($params, ltrim($q, '#'), $like, $like, $like, $like, $like);
     }
 
     return compact('status', 'dateFilter', 'q', 'sort', 'appointmentId', 'vet', 'where', 'params');
@@ -455,7 +457,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
         $action = posted_string('action');
         try {
             $pdo->beginTransaction();
-            $a = $pdo->prepare('SELECT a.*,p.owner_id FROM Appointments a JOIN Pets p ON p.pet_id=a.pet_id WHERE appointment_id=? FOR UPDATE');
+            $a = $pdo->prepare('SELECT a.*,p.owner_id,p.pet_name FROM Appointments a JOIN Pets p ON p.pet_id=a.pet_id WHERE appointment_id=? FOR UPDATE');
             $a->execute([$id]);
             $row = $a->fetch();
             if (!$row) {
@@ -503,6 +505,41 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                     role_notify_vet($pdo, $row['vet_id'] ? (int) $row['vet_id'] : null, 'appointment', 'Appointment cancelled', 'Appointment #' . $id . ' was cancelled.', 'vet/appointments.php', 'appointment_cancelled_' . $id);
                 }
                 role_notify_role($pdo, 'admin', 'appointment', 'Appointment cancelled', 'Appointment #' . $id . ' was cancelled.', 'admin/appointments.php', 'appointment_cancelled_admin_' . $id);
+            } elseif ($action === 'start_consultation' && in_array($row['status'], ['Check-in', 'Waiting'], true)) {
+                $veterinaryService = $pdo->prepare(
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM AppointmentServices aps
+                        JOIN Services s ON s.service_id = aps.service_id
+                        WHERE aps.appointment_id = ?
+                          AND s.service_category <> 'Grooming & Hygiene'
+                    )"
+                );
+                $veterinaryService->execute([$id]);
+                if (!(int) $veterinaryService->fetchColumn()) {
+                    throw new InvalidArgumentException('Consultation can only be started for veterinary appointments.');
+                }
+                $pdo->prepare("UPDATE Appointments SET status = 'In Consultation' WHERE appointment_id = ?")
+                    ->execute([$id]);
+                $success = 'Consultation started.';
+                role_notify_owner(
+                    $pdo,
+                    (int) $row['owner_id'],
+                    'appointment',
+                    'Consultation started',
+                    'The consultation for ' . $row['pet_name'] . ' has started.',
+                    'client/appointments.php',
+                    'consult_started_owner_' . $id
+                );
+                role_notify_role(
+                    $pdo,
+                    'admin',
+                    'appointment',
+                    'Consultation started',
+                    'The consultation for ' . $row['pet_name'] . ' (appointment #' . $id . ') has started.',
+                    'admin/appointments.php',
+                    'consult_started_admin_' . $id
+                );
             } elseif ($action === 'pickup_ready') {
                 if (!in_array($row['status'], ['Check-in', 'Waiting', 'In Consultation', 'Complete'], true)
                     || $row['appointment_date'] > date('Y-m-d H:i:s')) {
@@ -589,23 +626,47 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
     $vetFilter = $filters['vet'];
     $where = $filters['where'];
     $params = $filters['params'];
-    $page = max(1, (int) ($_GET['page'] ?? 1));
+    $groomingPage = max(1, (int) ($_GET['grooming_page'] ?? 1));
+    $vetPage = max(1, (int) ($_GET['vet_page'] ?? 1));
     $perPage = 12;
 
     $from = 'FROM Appointments a
              JOIN Pets p ON p.pet_id = a.pet_id
              JOIN PetOwners o ON o.owner_id = p.owner_id
              LEFT JOIN Veterinarians v ON v.vet_id = a.vet_id';
-    $countStatement = $pdo->prepare("SELECT COUNT(*) $from $where");
-    $countStatement->execute($params);
-    $total = (int) $countStatement->fetchColumn();
-    $pages = max(1, (int) ceil($total / $perPage));
-    $page = min($page, $pages);
-    $offset = ($page - 1) * $perPage;
+    $groomingCondition = "EXISTS (
+        SELECT 1
+        FROM AppointmentServices assigned_aps
+        JOIN Services assigned_service ON assigned_service.service_id = assigned_aps.service_id
+        JOIN Groomers assigned_groomer ON assigned_groomer.groomer_id = assigned_aps.groomer_id
+        WHERE assigned_aps.appointment_id = a.appointment_id
+          AND assigned_service.service_category = 'Grooming & Hygiene'
+    )";
+    $anyGroomingCondition = "EXISTS (
+        SELECT 1
+        FROM AppointmentServices grooming_aps
+        JOIN Services grooming_service ON grooming_service.service_id = grooming_aps.service_id
+        WHERE grooming_aps.appointment_id = a.appointment_id
+          AND grooming_service.service_category = 'Grooming & Hygiene'
+    )";
+    $groomingWhere = $where . ' AND ' . $groomingCondition;
+    $vetWhere = $where . ' AND NOT ' . $anyGroomingCondition;
+    $groomingCountStatement = $pdo->prepare("SELECT COUNT(*) $from $groomingWhere");
+    $groomingCountStatement->execute($params);
+    $groomingTotal = (int) $groomingCountStatement->fetchColumn();
+    $vetCountStatement = $pdo->prepare("SELECT COUNT(*) $from $vetWhere");
+    $vetCountStatement->execute($params);
+    $vetTotal = (int) $vetCountStatement->fetchColumn();
+    $groomingPages = max(1, (int) ceil($groomingTotal / $perPage));
+    $vetPages = max(1, (int) ceil($vetTotal / $perPage));
+    $groomingPage = min($groomingPage, $groomingPages);
+    $vetPage = min($vetPage, $vetPages);
+    $groomingOffset = ($groomingPage - 1) * $perPage;
+    $vetOffset = ($vetPage - 1) * $perPage;
+    $total = $groomingTotal + $vetTotal;
     $direction = $sort === 'oldest' ? 'ASC' : 'DESC';
 
-    $st = $pdo->prepare(
-        "SELECT a.appointment_id, a.appointment_date, a.duration_minutes, a.status, a.pickup_ready_at, a.picked_up_at, a.payment_timing_preference,
+    $appointmentSelect = "SELECT a.appointment_id, a.appointment_date, a.duration_minutes, a.status, a.pickup_ready_at, a.picked_up_at, a.payment_timing_preference,
                 a.preferred_payment_method, p.pet_id, p.pet_name, o.full_name AS owner_name, v.full_name AS vet_name,
                 IF(p.photo_data IS NULL, NULL, COALESCE(UNIX_TIMESTAMP(p.photo_updated_at), 1)) AS photo_ver,
                 EXISTS(
@@ -614,15 +675,24 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
                     WHERE aps.appointment_id = a.appointment_id
                       AND s.service_category = 'Grooming & Hygiene'
                 ) AS pickup_eligible,
+                (SELECT GROUP_CONCAT(DISTINCT g.full_name ORDER BY g.full_name SEPARATOR ', ')
+                   FROM AppointmentServices aps
+                   JOIN Groomers g ON g.groomer_id = aps.groomer_id
+                   JOIN Services s ON s.service_id = aps.service_id
+                  WHERE aps.appointment_id = a.appointment_id
+                    AND s.service_category = 'Grooming & Hygiene') AS groomer_name,
                 (SELECT GROUP_CONCAT(s.service_name ORDER BY s.service_name SEPARATOR ', ')
                    FROM AppointmentServices aps JOIN Services s ON s.service_id = aps.service_id
                   WHERE aps.appointment_id = a.appointment_id) AS services
-         $from $where
+         $from %s
          ORDER BY a.appointment_date $direction, a.appointment_id $direction
-         LIMIT $perPage OFFSET $offset"
-    );
-    $st->execute($params);
-    $rows = $st->fetchAll();
+         LIMIT $perPage OFFSET %d";
+    $groomingStatement = $pdo->prepare(sprintf($appointmentSelect, $groomingWhere, $groomingOffset));
+    $groomingStatement->execute($params);
+    $groomingRows = $groomingStatement->fetchAll();
+    $vetStatement = $pdo->prepare(sprintf($appointmentSelect, $vetWhere, $vetOffset));
+    $vetStatement->execute($params);
+    $vetRows = $vetStatement->fetchAll();
 
     // ---- Summary numbers (not affected by the filters) ----
     $counts = array_fill_keys($allStatuses, 0);
@@ -649,9 +719,11 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
     ], $vets);
 
     // ---- URL builder that keeps the current filters ----
-    $url = function (array $override = []) use ($q, $status, $dateFilter, $sort, $appointmentId, $vetFilter): string {
+    $url = function (array $override = []) use ($q, $status, $dateFilter, $sort, $appointmentId, $vetFilter, $groomingPage, $vetPage): string {
         $p = array_merge(['q' => $q, 'status' => $status, 'vet' => $vetFilter, 'date' => $dateFilter, 'sort' => $sort === 'oldest' ? 'oldest' : '',
-            'appointment_id' => $appointmentId ?: ''], $override);
+            'appointment_id' => $appointmentId ?: '',
+            'grooming_page' => $groomingPage > 1 ? $groomingPage : '',
+            'vet_page' => $vetPage > 1 ? $vetPage : ''], $override);
         $p = array_filter($p, static function ($v) { return $v !== '' && $v !== null; });
         return 'appointments.php' . ($p ? '?' . http_build_query($p) : '');
     };
@@ -697,7 +769,7 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
         <input type="hidden" name="status" value="<?= e($status) ?>">
         <?php if ($appointmentId > 0): ?><input type="hidden" name="appointment_id" value="<?= $appointmentId ?>"><?php endif; ?>
         <label class="ap-field ap-search">Search
-          <input type="search" name="q" value="<?= e($q) ?>" placeholder="Pet, owner, veterinarian, service or #ID" autocomplete="off" maxlength="80">
+          <input type="search" name="q" value="<?= e($q) ?>" placeholder="Pet, owner, vet, groomer, service or #ID" autocomplete="off" maxlength="80">
         </label>
         <label class="ap-field">Veterinarian
           <select name="vet">
@@ -751,10 +823,16 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
 
         <?php /* .ap-body keeps a constant minimum height, so the box never collapses when there is no data */ ?>
         <div class="ap-body">
-        <?php if ($rows): ?>
+        <?php if ($total > 0): ?>
+          <?php foreach ([
+              ['title' => 'Grooming service appointments', 'rows' => $groomingRows, 'is_grooming' => true, 'page' => $groomingPage, 'pages' => $groomingPages, 'page_key' => 'grooming_page'],
+              ['title' => 'Veterinary appointments', 'rows' => $vetRows, 'is_grooming' => false, 'page' => $vetPage, 'pages' => $vetPages, 'page_key' => 'vet_page'],
+          ] as $appointmentGroup): if (!$appointmentGroup['rows']) continue; ?>
+          <section class="ap-register-group">
+            <h3><?= e($appointmentGroup['title']) ?></h3>
           <div class="ap-table-wrap data-table-card">
             <table class="ap-table">
-              <colgroup><col style="width:60px"><col style="width:150px"><col style="width:120px"><col style="width:140px"><col style="width:140px"><col style="width:150px"><col style="width:120px"><col style="width:100px"><col></colgroup>
+              <colgroup><col style="width:50px"><col style="width:118px"><col style="width:105px"><col style="width:95px"><col style="width:215px"><col style="width:95px"><col style="width:105px"><col style="width:92px"><col style="width:125px"></colgroup>
               <thead>
                 <tr>
                   <th class="ap-col-id">ID</th>
@@ -763,19 +841,21 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
                   <th>Owner</th>
                   <th>Services</th>
                   <th>Payment</th>
-                  <th>Veterinarian</th>
+                  <th><?= $appointmentGroup['is_grooming'] ? 'Groomer' : 'Veterinarian' ?></th>
                   <th>Status</th>
                   <th class="ap-col-actions">Actions</th>
                 </tr>
               </thead>
               <tbody>
-              <?php foreach ($rows as $r):
+              <?php foreach ($appointmentGroup['rows'] as $r):
                   $ts = strtotime($r['appointment_date']);
                   $photo = ($r['photo_ver'] && function_exists('pet_photo_url')) ? pet_photo_url($r['photo_ver'], (int) $r['pet_id']) : '';
                   $serviceList = array_filter(array_map('trim', explode(',', (string) $r['services'])));
                   $canApprove = $r['status'] === 'Pending';
                   $canReject = $canApprove;
                   $canCancel = in_array($r['status'], ['Pending', 'Scheduled', 'Check-in'], true);
+                  $canStartConsultation = !$appointmentGroup['is_grooming']
+                      && in_array($r['status'], ['Check-in', 'Waiting'], true);
                   $pickupReady = !empty($r['pickup_ready_at']) && empty($r['picked_up_at']);
                   $canMarkPickupReady = !empty($r['pickup_eligible'])
                       && !$pickupReady
@@ -804,14 +884,17 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
                       <div class="ap-pay"><b><?= e($r['payment_timing_preference'] === 'Advance request' ? 'Advance requested' : 'Pay at clinic') ?></b><em><?= e($r['preferred_payment_method'] ?? '') ?></em></div>
                     <?php else: ?><span class="ap-muted">—</span><?php endif; ?>
                   </td>
-                  <td data-label="Veterinarian"><?= $r['vet_name'] ? e($r['vet_name']) : '<span class="ap-muted">To be assigned</span>' ?></td>
+                  <td data-label="<?= $appointmentGroup['is_grooming'] ? 'Groomer' : 'Veterinarian' ?>">
+                    <?php $assignedProvider = $appointmentGroup['is_grooming'] ? $r['groomer_name'] : $r['vet_name']; ?>
+                    <?= $assignedProvider ? e($assignedProvider) : '<span class="ap-muted">To be assigned</span>' ?>
+                  </td>
                   <td data-label="Status">
                     <span class="status <?= e(role_status_class($r['status'])) ?>"><?= e($r['status']) ?></span>
                     <?php if (!empty($r['picked_up_at'])): ?><small class="ap-muted">Picked up <?= e(date('M j, g:i A', strtotime((string) $r['picked_up_at']))) ?></small>
                     <?php elseif ($pickupReady): ?><span class="status pickup-ready">Ready for pickup</span><?php endif; ?>
                   </td>
                   <td data-label="Actions" class="ap-col-actions">
-                    <?php if ($canApprove || $canReject || $canCancel || $canMarkPickupReady): ?>
+                    <?php if ($canApprove || $canReject || $canCancel || $canStartConsultation || $canMarkPickupReady): ?>
                       <div class="ap-actions">
                         <?php if ($canApprove): ?>
                           <form method="post" class="ap-approve-form">
@@ -831,6 +914,14 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
                             data-id="<?= (int) $r['appointment_id'] ?>" data-pet="<?= e($r['pet_name']) ?>" data-owner="<?= e($r['owner_name']) ?>"
                             data-when="<?= e(date('D, M j, Y · g:i A', $ts)) ?>">Cancel</button>
                         <?php endif; ?>
+                        <?php if ($canStartConsultation): ?>
+                          <form method="post">
+                            <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
+                            <input type="hidden" name="appointment_id" value="<?= (int) $r['appointment_id'] ?>">
+                            <input type="hidden" name="action" value="start_consultation">
+                            <button class="button small" type="submit">Start consultation</button>
+                          </form>
+                        <?php endif; ?>
                         <?php if ($canMarkPickupReady): ?>
                           <form method="post">
                             <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
@@ -847,24 +938,26 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
               </tbody>
             </table>
           </div>
-          <?php if ($pages > 1): ?>
-            <nav class="ap-pager" aria-label="Pages">
-              <?php for ($i = 1; $i <= $pages; $i++):
-                  if ($pages > 9 && $i !== 1 && $i !== $pages && abs($i - $page) > 2) {
-                      if ($i === 2 || $i === $pages - 1) { echo '<span class="ap-gap">…</span>'; }
+          <?php if ($appointmentGroup['pages'] > 1): ?>
+            <nav class="ap-pager" aria-label="<?= e($appointmentGroup['title']) ?> pages">
+              <?php for ($i = 1; $i <= $appointmentGroup['pages']; $i++):
+                  if ($appointmentGroup['pages'] > 9 && $i !== 1 && $i !== $appointmentGroup['pages'] && abs($i - $appointmentGroup['page']) > 2) {
+                      if ($i === 2 || $i === $appointmentGroup['pages'] - 1) { echo '<span class="ap-gap">…</span>'; }
                       continue;
                   }
-                  if ($i === $page): ?><span class="on" aria-current="page"><?= $i ?></span><?php else: ?><a href="<?= e($url(['page' => $i > 1 ? $i : ''])) ?>"><?= $i ?></a><?php endif;
+                  if ($i === $appointmentGroup['page']): ?><span class="on" aria-current="page"><?= $i ?></span><?php else: ?><a href="<?= e($url([$appointmentGroup['page_key'] => $i > 1 ? $i : ''])) ?>"><?= $i ?></a><?php endif;
               endfor; ?>
             </nav>
           <?php endif; ?>
+          </section>
+          <?php endforeach; ?>
         <?php else: ?>
           <div class="ap-table-wrap data-table-card">
             <table class="ap-table ap-table-empty" aria-hidden="true">
-              <colgroup><col style="width:60px"><col style="width:150px"><col style="width:120px"><col style="width:140px"><col style="width:140px"><col style="width:150px"><col style="width:120px"><col style="width:100px"><col></colgroup>
+              <colgroup><col style="width:50px"><col style="width:118px"><col style="width:105px"><col style="width:95px"><col style="width:215px"><col style="width:95px"><col style="width:105px"><col style="width:92px"><col style="width:125px"></colgroup>
               <thead>
                 <tr>
-                  <th class="ap-col-id">ID</th><th>Date &amp; time</th><th>Pet</th><th>Owner</th><th>Services</th><th>Payment</th><th>Veterinarian</th><th>Status</th><th class="ap-col-actions">Actions</th>
+                  <th class="ap-col-id">ID</th><th>Date &amp; time</th><th>Pet</th><th>Owner</th><th>Services</th><th>Payment</th><th>Veterinarian / Groomer</th><th>Status</th><th class="ap-col-actions">Actions</th>
                 </tr>
               </thead>
             </table>
@@ -956,12 +1049,15 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
       .ap-resultbar{padding:12px 20px;color:#42637e;font-size:.84rem;border-bottom:1px solid #e1edf6}
       .ap-resultbar strong{color:#002e4a}
       .ap-body{padding:18px 24px 24px;display:flex;flex-direction:column;min-height:440px}
-      .ap-body > .ap-table-wrap{width:100%;min-height:420px;margin:0;flex:none;border-radius:12px}
+      .ap-register-group{width:100%}
+      .ap-register-group + .ap-register-group{margin-top:22px}
+      .ap-register-group h3{margin:0 0 10px;color:#002e4a;font-size:.98rem}
+      .ap-register-group .ap-table-wrap{width:100%;margin:0;border-radius:12px}
       .ap-body > .ap-pager{margin-top:auto}
 
       /* ---------- Table (light-blue header with column dividers) ---------- */
       .ap-table-wrap{overflow-x:auto}
-      .ap-table{width:100%;min-width:1080px;border-collapse:separate;border-spacing:0;text-align:left;table-layout:auto}
+      .ap-table{width:100%;min-width:1000px;border-collapse:separate;border-spacing:0;text-align:left;table-layout:fixed}
       .ap-table thead th{padding:13px 16px;color:#002e4a;background:linear-gradient(180deg,#e4f1fb,#cfe5f5);border-right:1px solid #b9d6ea;border-bottom:2px solid #a9cbe3;font-size:.72rem;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}
       .ap-table thead th:last-child{border-right:0}
       .ap-table td{padding:15px 16px;border-bottom:1px solid #e6eff6;color:#17324d;font-size:.9rem;vertical-align:middle;white-space:normal;overflow:visible}
@@ -971,26 +1067,26 @@ role_render('staff', ['appointments'], 'Appointments', 'Approve, monitor and can
       .ap-table tbody tr:last-child td{border-bottom:0}
       .ap-nowrap{white-space:nowrap}
       .ap-col-id{width:76px}
-      .ap-col-actions{width:190px}
+      .ap-col-actions{width:125px}
       .ap-id{color:#7b97ad;font-size:.8rem;font-weight:600}
 
       /* Date & time: each line is its own block, so nothing runs together */
       .ap-table .ap-when{display:flex;flex-direction:column;align-items:flex-start;gap:2px;line-height:1.25}
       .ap-table .ap-when b,.ap-table .ap-when em{display:block;font-style:normal}
       .ap-table .ap-when-date{color:#002e4a;font-size:.9rem;font-weight:700}
-      .ap-table .ap-when-time{color:#42637e;font-size:.84rem;font-weight:400}
+      .ap-table .ap-when-time{color:#42637e;font-size:.84rem;font-weight:400;white-space:normal}
 
-      .ap-pet{display:flex;align-items:center;gap:11px;min-width:140px}
+      .ap-pet{display:flex;align-items:center;gap:8px;min-width:0}
       .ap-pet-name{color:#002e4a;font-weight:700;font-size:.9rem}
       .ap-avatar{width:40px;height:40px;flex:none;display:grid;place-items:center;overflow:hidden;color:#015b8c;background:#d8ebf8;border-radius:50%;font-weight:700}
       .ap-avatar img{width:100%;height:100%;object-fit:cover}
-      .ap-chips{display:flex;flex-wrap:wrap;gap:6px;min-width:150px}
-      .ap-chip{padding:4px 10px;display:inline-block;color:#015b8c;background:#eaf3fa;border-radius:999px;font-size:.78rem;font-weight:600;line-height:1.3}
+      .ap-chips{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+      .ap-chip{max-width:100%;padding:4px 10px;display:inline-block;overflow-wrap:anywhere;color:#015b8c;background:#eaf3fa;border-radius:999px;font-size:.78rem;font-weight:600;line-height:1.3}
       .ap-table .ap-pay{display:flex;flex-direction:column;gap:2px;line-height:1.3}
       .ap-table .ap-pay b{display:block;color:#002e4a;font-size:.86rem;font-weight:700}
       .ap-table .ap-pay em{display:block;color:#5a7a92;font-size:.8rem;font-style:normal}
       .ap-muted{color:#8aa3b6;font-size:.86rem}
-      .ap-actions{display:flex;flex-wrap:wrap;gap:8px}.ap-actions form{margin:0}
+      .ap-actions{display:flex;align-items:flex-start;flex-direction:column;gap:6px}.ap-actions form{max-width:100%;margin:0}.ap-actions .button{max-width:100%;white-space:normal}
 
       /* ---------- Empty state (same height as a populated table) ---------- */
       .ap-empty{flex:1;min-height:300px;padding:32px 20px;font-size:.9rem;display:grid;align-content:center;justify-items:center;gap:8px;color:#42637e;text-align:center}

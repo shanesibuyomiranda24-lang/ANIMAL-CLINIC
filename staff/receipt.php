@@ -4,8 +4,21 @@ require_role(['staff']);
 
 $paymentId = filter_var($_GET['payment_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
 $receipt = null;
+$pdo = db();
+$accountStatement = $pdo->prepare(
+    "SELECT s.`role`
+     FROM Users u
+     JOIN Staff s ON s.staff_id = u.staff_id
+     WHERE u.user_id = ? AND u.`role` = 'staff' AND u.status = 'active'"
+);
+$accountStatement->execute([(int) $_SESSION['user_id']]);
+$staffPosition = $accountStatement->fetchColumn();
+if ($staffPosition === 'Groomer') {
+    http_response_code(403);
+    exit('Billing is not available for groomer accounts.');
+}
 if ($paymentId !== false && $paymentId !== null) {
-    $statement = db()->prepare(
+    $statement = $pdo->prepare(
         'SELECT r.receipt_no, r.issued_at, issued.full_name AS issued_by,
                 pay.payment_id, pay.amount_paid, pay.payment_method, pay.payment_date,
                 pay.payment_status, pay.verification_status, pay.transaction_reference, pay.void_reason,

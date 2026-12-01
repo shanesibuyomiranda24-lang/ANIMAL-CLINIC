@@ -384,13 +384,13 @@ role_render(
         $patientStatement = $pdo->prepare(
             "SELECT p.pet_id, p.pet_name, p.species, p.breed, p.gender, p.birth_date, p.photo_updated_at,
                     o.full_name AS owner_name,
-                    COUNT(CASE WHEN a.status IN ('Check-in', 'In Consultation', 'Complete') THEN 1 END) AS visit_count,
-                    MAX(CASE WHEN a.status IN ('Check-in', 'In Consultation', 'Complete') THEN a.appointment_date END) AS last_visit,
-                    SUM(a.status IN ('Check-in', 'In Consultation')) AS active_visits
+                    COUNT(*) AS visit_count,
+                    MAX(a.appointment_date) AS last_visit,
+                    0 AS active_visits
              FROM Appointments a
              JOIN Pets p ON p.pet_id = a.pet_id
              JOIN PetOwners o ON o.owner_id = p.owner_id
-             WHERE a.vet_id = ?
+             WHERE a.vet_id = ? AND a.status = 'Complete'
              GROUP BY p.pet_id, p.pet_name, p.species, p.breed, p.gender, p.birth_date,
                       p.photo_updated_at, o.full_name
              ORDER BY active_visits DESC, last_visit DESC, p.pet_name"
@@ -400,6 +400,7 @@ role_render(
 
         $visitsByPet = [];
         $petByAppointment = [];
+        $visitByAppointment = [];
         $visitStatement = $pdo->prepare(
             "SELECT a.appointment_id, a.pet_id, a.appointment_date, a.status,
                     m.symptoms, m.examination, m.diagnosis, m.treatment, m.recommendations,
@@ -414,6 +415,7 @@ role_render(
             $petId = (int) $visit['pet_id'];
             $visitsByPet[$petId][] = $visit;
             $petByAppointment[(int) $visit['appointment_id']] = $petId;
+            $visitByAppointment[(int) $visit['appointment_id']] = $visit;
         }
 
         $appointmentsStatement = $pdo->prepare(
@@ -725,11 +727,18 @@ role_render(
         if ($initial !== null && $initial['type'] === 'record' && empty($initial['pet_id'])) {
             $initial['pet_id'] = $petByAppointment[(int) $initial['appointment_id']] ?? 0;
         }
-        if ($initial === null && $requestedAppointmentId > 0 && isset($petByAppointment[$requestedAppointmentId])) {
+        if ($initial === null && $requestedAppointmentId > 0 && isset($visitByAppointment[$requestedAppointmentId])) {
+            $visit = $visitByAppointment[$requestedAppointmentId];
             $initial = [
                 'type' => 'record-open',
                 'pet_id' => $petByAppointment[$requestedAppointmentId],
                 'appointment_id' => $requestedAppointmentId,
+                'symptoms' => $visit['symptoms'] ?? '',
+                'examination' => $visit['examination'] ?? '',
+                'diagnosis' => $visit['diagnosis'] ?? '',
+                'treatment' => $visit['treatment'] ?? '',
+                'notes' => $visit['recommendations'] ?? '',
+                'follow_up_date' => $visit['follow_up_date'] ?? '',
             ];
         } elseif ($initial === null && $requestedPetId > 0) {
             $patientIds = array_map(static function (array $patient): int {
@@ -936,6 +945,9 @@ role_render(
                   const recordButton = content.querySelector('.vm-record-btn[data-id="' + initial.appointment_id + '"]');
                   if (recordButton) openRecord(recordButton, null);
                 }
+              } else if (initial.type === 'record' || initial.type === 'record-open') {
+                openRecord(null, initial);
+                if (serverError) recordValues = recordFields.map(function () { return ''; });
               }
             }
           }());

@@ -27,10 +27,22 @@ try {
     $statement = $pdo->prepare(
         "SELECT a.appointment_id, a.appointment_date, a.status, p.pet_name,
                 o.full_name AS owner_name, v.full_name AS vet_name,
-                (SELECT GROUP_CONCAT(s.service_name ORDER BY s.service_name SEPARATOR ', ')
+                (SELECT GROUP_CONCAT(DISTINCT s.service_name ORDER BY s.service_name SEPARATOR ', ')
                    FROM AppointmentServices aps
                    JOIN Services s ON s.service_id = aps.service_id
-                  WHERE aps.appointment_id = a.appointment_id) AS service_names,
+                  WHERE aps.appointment_id = a.appointment_id
+                     AND COALESCE(s.service_category, '') <> 'Grooming & Hygiene') AS vet_service_names,
+                (SELECT GROUP_CONCAT(DISTINCT s.service_name ORDER BY s.service_name SEPARATOR ', ')
+                   FROM AppointmentServices aps
+                   JOIN Services s ON s.service_id = aps.service_id
+                  WHERE aps.appointment_id = a.appointment_id
+                    AND s.service_category = 'Grooming & Hygiene') AS grooming_service_names,
+                (SELECT GROUP_CONCAT(DISTINCT g.full_name ORDER BY g.full_name SEPARATOR ', ')
+                   FROM AppointmentServices aps
+                   JOIN Groomers g ON g.groomer_id = aps.groomer_id
+                   JOIN Services s ON s.service_id = aps.service_id
+                  WHERE aps.appointment_id = a.appointment_id
+                    AND s.service_category = 'Grooming & Hygiene') AS groomer_names,
                 mr.record_id, mr.diagnosis
          FROM Appointments a
          INNER JOIN Pets p ON p.pet_id = a.pet_id AND p.archived_at IS NULL
@@ -42,6 +54,16 @@ try {
     );
     $statement->execute();
     $appointments = $statement->fetchAll();
+    $vetAppointments = [];
+    $groomingAppointments = [];
+    foreach ($appointments as $appointment) {
+        if (!empty($appointment['vet_service_names'])) {
+            $vetAppointments[] = $appointment;
+        }
+        if (!empty($appointment['grooming_service_names']) && !empty($appointment['groomer_names'])) {
+            $groomingAppointments[] = $appointment;
+        }
+    }
 } catch (PDOException $ex) {
     error_log($ex->getMessage());
     $error = 'Appointment data is unavailable. Check the database connection and required table names.';
@@ -179,6 +201,11 @@ $statusClass = function ($value): string {
     body.admin-dashboard .form-grid label,body.admin-dashboard label.field{font-size:.82rem}
     body.admin-dashboard input,body.admin-dashboard select,body.admin-dashboard textarea{font-family:inherit;font-size:.875rem}
     body.admin-dashboard .hint,body.admin-dashboard .form-note,body.admin-dashboard .data-count{font-size:.8rem}
+    body.admin-dashboard .service-cell{overflow:visible!important;white-space:normal!important}
+    body.admin-dashboard .service-summary{display:flex;align-items:center;gap:7px;min-width:0}
+    body.admin-dashboard .service-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    body.admin-dashboard .service-view-all{flex:0 0 auto;padding:2px 7px;color:var(--blue-700);background:#fff;border:1px solid #b8d2e5;border-radius:999px;font-size:.72rem;font-weight:700;cursor:pointer}
+    body.admin-dashboard .service-view-all:hover{background:var(--blue-50)}
     @media(max-width:760px){body.admin-dashboard .topbar-title h1{font-size:1.12rem}body.admin-dashboard .topbar-title p{font-size:.78rem}}
     @media(max-width:480px){body.admin-dashboard .topbar-title h1{font-size:1.05rem}body.admin-dashboard .page-intro h2{font-size:1.15rem}body.admin-dashboard .panel-header{padding:9px 11px}body.admin-dashboard .panel-header h2,body.admin-dashboard .panel-title h2{font-size:.95rem}body.admin-dashboard .panel-body{padding:12px}}
   </style>
@@ -248,38 +275,70 @@ $statusClass = function ($value): string {
           <article class="stat-card" style="--accent:#c4453d"><span class="stat-label">In-Consultation Without Records</span><strong class="stat-value"><?= number_format((int) $counts['open_cases']) ?></strong></article>
         </section>
 
+        <section class="panel" style="margin-bottom:20px">
+          <div class="panel-header"><div class="panel-title"><h2>Grooming Appointment Register</h2></div><span class="data-count" id="grooming-appt-count" aria-live="polite"><?= number_format(count($groomingAppointments)) ?> shown</span></div>
+          <div class="panel-body">
+            <div class="table-wrap data-table-card">
+              <table class="records-table appointments-table">
+                <colgroup><col style="width:5rem"><col style="width:11rem"><col style="width:13%"><col style="width:14%"><col style="width:22%"><col style="width:18%"><col style="width:9rem"></colgroup>
+                <thead><tr><th>ID</th><th class="col-center">Date &amp; Time</th><th>Pet</th><th>Owner</th><th>Groomer</th><th>Service</th><th class="col-center">Status</th></tr></thead>
+                <tbody>
+                  <?php foreach ($groomingAppointments as $appointment):
+                      $groomer = $appointment['groomer_names'] ?: 'Not assigned';
+                      $service = $appointment['grooming_service_names'] ?: 'Not assigned';
+                  ?>
+                    <tr>
+                      <td class="col-id" data-label="ID">#<?= (int) $appointment['appointment_id'] ?></td>
+                      <td class="col-center" data-label="Date &amp; Time"><?= e(date('M j, Y g:i A', strtotime($appointment['appointment_date']))) ?></td>
+                      <td title="<?= e($appointment['pet_name']) ?>" data-label="Pet"><?= e($appointment['pet_name']) ?></td>
+                      <td title="<?= e($appointment['owner_name']) ?>" data-label="Owner"><?= e($appointment['owner_name']) ?></td>
+                      <td title="<?= e($groomer) ?>" data-label="Groomer"><?= e($groomer) ?></td>
+                      <td class="service-cell" data-label="Service">
+                        <div class="service-summary"><span class="service-name" title="<?= e($service) ?>" data-service-short><?= e($service) ?></span><?php if (strpos($service, ',') !== false): ?><button class="service-view-all" type="button" data-service-full="<?= e($service) ?>">View all</button><?php endif; ?></div>
+                      </td>
+                      <td class="col-center" data-label="Status"><span class="status <?= e($statusClass($appointment['status'])) ?>"><?= e($appointment['status']) ?></span></td>
+                    </tr>
+                  <?php endforeach; ?>
+                  <?php if (!$groomingAppointments): ?>
+                    <tr class="empty-row"><td colspan="7"><div class="empty-state-box"><span>No grooming appointments found</span><small>No grooming appointments have been recorded yet.</small></div></td></tr>
+                  <?php endif; ?>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
         <section class="panel">
-          <div class="panel-header"><div class="panel-title"><h2>Appointment Register</h2></div><span class="data-count" id="appt-count" aria-live="polite" aria-atomic="true"><?= number_format(count($appointments)) ?> shown</span></div>
+          <div class="panel-header"><div class="panel-title"><h2>Veterinary Appointment Register</h2></div><span class="data-count" id="vet-appt-count" aria-live="polite"><?= number_format(count($vetAppointments)) ?> shown</span></div>
           <div class="panel-body">
             <form class="toolbar" id="appointment-filters" onsubmit="return false">
-              <label>Search pet, owner, veterinarian, service, or ID<input type="search" id="appt-search" placeholder="Search any part of a name, service, or ID…" maxlength="100" autocomplete="off"></label>
+              <label>Search pet, owner, veterinarian, service, diagnosis, or ID<input type="search" id="appt-search" placeholder="Search any part of a name, service, diagnosis, or ID…" maxlength="100" autocomplete="off"></label>
               <label>Status<select id="appt-status"><option value="">All statuses</option><?php foreach ($allowedStatuses as $status): ?><option value="<?= e($status) ?>"><?= e($status) ?></option><?php endforeach; ?></select></label>
               <label>Date<input type="date" id="appt-date"></label>
               <button class="button secondary" type="button" id="appt-clear">Clear</button>
             </form>
             <div class="table-wrap data-table-card">
               <table class="records-table appointments-table">
-                <colgroup><col style="width:5rem"><col style="width:10rem"><col style="width:13%"><col style="width:14%"><col style="width:14%"><col style="width:16%"><col style="width:18%"><col style="width:9rem"></colgroup>
+                <colgroup><col style="width:5rem"><col style="width:10rem"><col style="width:13%"><col style="width:14%"><col style="width:14%"><col style="width:18%"><col style="width:18%"><col style="width:9rem"></colgroup>
                 <thead><tr><th>ID</th><th class="col-center">Date &amp; Time</th><th>Pet</th><th>Owner</th><th>Veterinarian</th><th>Service</th><th>Diagnosis</th><th class="col-center">Status</th></tr></thead>
                 <tbody id="appt-body">
-                  <?php foreach ($appointments as $appointment):
+                  <?php foreach ($vetAppointments as $appointment):
                       $vet = $appointment['vet_name'] ?: 'Unassigned';
                       $vetPlain = preg_replace('/^dr\.?\s+/i', '', (string) $appointment['vet_name']);
-                      $service = $appointment['service_names'] ?: 'Not assigned';
+                      $service = $appointment['vet_service_names'] ?: 'Not assigned';
                       $diagnosis = $appointment['diagnosis'] ?: ($appointment['record_id'] ? 'Record available' : 'Not recorded');
-                        $searchText = mb_strtolower(implode(' ', array_filter([
-                            (string) $appointment['appointment_id'],
+                      $searchText = mb_strtolower(implode(' ', array_filter([
+                          (string) $appointment['appointment_id'],
                           $appointment['pet_name'],
                           $appointment['owner_name'],
                           $appointment['vet_name'],
                           $vetPlain,
-                            $service,
-                            $diagnosis,
+                          $service,
+                          $diagnosis,
                       ])));
                   ?>
                     <tr class="appt-row"
-                        data-id="<?= (int) $appointment['appointment_id'] ?>"
-                          data-search="<?= e($searchText) ?>"
+                        data-search="<?= e($searchText) ?>"
                         data-status="<?= e($appointment['status']) ?>"
                         data-date="<?= e(date('Y-m-d', strtotime($appointment['appointment_date']))) ?>">
                       <td class="col-id" data-label="ID">#<?= (int) $appointment['appointment_id'] ?></td>
@@ -287,13 +346,15 @@ $statusClass = function ($value): string {
                       <td title="<?= e($appointment['pet_name']) ?>" data-label="Pet"><?= e($appointment['pet_name']) ?></td>
                       <td title="<?= e($appointment['owner_name']) ?>" data-label="Owner"><?= e($appointment['owner_name']) ?></td>
                       <td title="<?= e($vet) ?>" data-label="Veterinarian"><?= e($vet) ?></td>
-                      <td title="<?= e($service) ?>" data-label="Service"><?= e($service) ?></td>
+                      <td class="service-cell" data-label="Service">
+                        <div class="service-summary"><span class="service-name" title="<?= e($service) ?>" data-service-short><?= e($service) ?></span><?php if (strpos($service, ',') !== false): ?><button class="service-view-all" type="button" data-service-full="<?= e($service) ?>">View all</button><?php endif; ?></div>
+                      </td>
                       <td title="<?= e($diagnosis) ?>" data-label="Diagnosis"><?= e($diagnosis) ?></td>
                       <td class="col-center" data-label="Status"><span class="status <?= e($statusClass($appointment['status'])) ?>"><?= e($appointment['status']) ?></span></td>
                     </tr>
                   <?php endforeach; ?>
-                  <tr class="empty-row" id="appt-empty"<?= $appointments ? ' hidden' : '' ?>>
-                    <td colspan="8"><div class="empty-state-box"><span>No records found</span><small><?= $appointments ? 'No appointments match your search or filters.' : 'No appointments have been recorded yet.' ?></small></div></td>
+                  <tr class="empty-row" id="appt-empty"<?= $vetAppointments ? ' hidden' : '' ?>>
+                    <td colspan="8"><div class="empty-state-box"><span>No records found</span><small><?= $vetAppointments ? 'No veterinary appointments match your search or filters.' : 'No veterinary appointments have been recorded yet.' ?></small></div></td>
                   </tr>
                 </tbody>
               </table>
@@ -312,7 +373,7 @@ $statusClass = function ($value): string {
       const clearBtn = document.getElementById('appt-clear');
       const rows = Array.from(document.querySelectorAll('#appt-body tr.appt-row'));
       const emptyRow = document.getElementById('appt-empty');
-      const count = document.getElementById('appt-count');
+      const count = document.getElementById('vet-appt-count');
       const normalize = (value) => String(value || '')
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
@@ -352,6 +413,18 @@ $statusClass = function ($value): string {
         dateInput.value = '';
         applyFilters();
         search.focus();
+      });
+      document.querySelectorAll('.service-view-all').forEach((button) => {
+        button.addEventListener('click', () => {
+          const summary = button.closest('.service-summary');
+          const name = summary?.querySelector('[data-service-short]');
+          if (!name) return;
+          const expanded = button.getAttribute('aria-expanded') === 'true';
+          name.textContent = expanded ? button.dataset.serviceFull.split(', ').slice(0, 1).join(', ') : button.dataset.serviceFull;
+          name.style.whiteSpace = expanded ? 'nowrap' : 'normal';
+          button.textContent = expanded ? 'View all' : 'Collapse';
+          button.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+        });
       });
       applyFilters();
 

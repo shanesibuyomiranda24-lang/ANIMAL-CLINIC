@@ -139,25 +139,6 @@ function role_render(string $role, array $active, string $title, string $subtitl
 
     $pdo = db();
     $userId = (int) ($_SESSION['user_id'] ?? 0);
-    $notificationError = '';
-    $notificationItems = [];
-    $unreadCount = 0;
-
-    try {
-        $markedId = filter_var($_GET['mark_notification_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-        if ($markedId !== false && $markedId !== null) {
-            notification_mark_read($pdo, $userId, (int) $markedId);
-        }
-        $unreadCount = notification_unread_count($pdo, $userId);
-        $notificationItems = notification_recent($pdo, $userId);
-    } catch (Throwable $ex) {
-        error_log('Role notification panel: ' . $ex->getMessage());
-        $notificationError = 'Notifications are temporarily unavailable.';
-    }
-
-    $notificationBadge = $unreadCount > 99 ? '99+' : (string) $unreadCount;
-    $fullName = (string) ($_SESSION['full_name'] ?? role_label($role));
-    $profileRoleLabel = role_label($role);
     $staffPosition = '';
     if ($role === 'staff') {
         $staffRoleStatement = $pdo->prepare(
@@ -169,6 +150,45 @@ function role_render(string $role, array $active, string $title, string $subtitl
         );
         $staffRoleStatement->execute([$userId]);
         $staffPosition = $staffRoleStatement->fetchColumn();
+    }
+    $notificationError = '';
+    $notificationItems = [];
+    $unreadCount = 0;
+
+    try {
+        $markedId = filter_var($_GET['mark_notification_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($markedId !== false && $markedId !== null) {
+            notification_mark_read($pdo, $userId, (int) $markedId);
+        }
+        if ($role === 'staff' && $staffPosition === 'Groomer') {
+            $unreadStatement = $pdo->prepare(
+                "SELECT COUNT(*) FROM Notifications
+                 WHERE user_id = ? AND is_read = 0 AND category <> 'billing'"
+            );
+            $unreadStatement->execute([$userId]);
+            $unreadCount = (int) $unreadStatement->fetchColumn();
+            $notificationStatement = $pdo->prepare(
+                "SELECT notification_id, category, title, message, link, is_read, created_at
+                 FROM Notifications
+                 WHERE user_id = ? AND category <> 'billing'
+                 ORDER BY created_at DESC, notification_id DESC
+                 LIMIT 8"
+            );
+            $notificationStatement->execute([$userId]);
+            $notificationItems = $notificationStatement->fetchAll();
+        } else {
+            $unreadCount = notification_unread_count($pdo, $userId);
+            $notificationItems = notification_recent($pdo, $userId);
+        }
+    } catch (Throwable $ex) {
+        error_log('Role notification panel: ' . $ex->getMessage());
+        $notificationError = 'Notifications are temporarily unavailable.';
+    }
+
+    $notificationBadge = $unreadCount > 99 ? '99+' : (string) $unreadCount;
+    $fullName = (string) ($_SESSION['full_name'] ?? role_label($role));
+    $profileRoleLabel = role_label($role);
+    if ($role === 'staff') {
         if (is_string($staffPosition) && trim($staffPosition) !== '') {
             $profileRoleLabel = $staffPosition;
         }
@@ -343,18 +363,24 @@ function role_render(string $role, array $active, string $title, string $subtitl
                 <?php foreach ($notificationItems as $item): ?>
                   <?php
                     $link = (string) ($item['link'] ?? '');
+                    $roleLocalLink = false;
                     if ($role === 'staff' && $staffPosition === 'Groomer') {
                         $notificationPage = basename((string) parse_url($link, PHP_URL_PATH));
                         if (in_array($notificationPage, ['appointments.php', 'groomer.php'], true)) {
                             $link = 'groomer.php';
+                            $roleLocalLink = true;
                         } elseif (in_array($notificationPage, ['groomer_schedule.php', 'schedules.php'], true)) {
                             $link = 'groomer_schedule.php';
+                            $roleLocalLink = true;
                         } elseif (in_array($notificationPage, ['staff_dashboard.php', 'groomer_dashboard.php'], true)) {
                             $link = 'staff_dashboard.php';
+                            $roleLocalLink = true;
                         } elseif ($notificationPage === 'pets.php') {
                             $link = 'pets.php';
+                            $roleLocalLink = true;
                         } elseif ($notificationPage === 'settings.php') {
                             $link = 'settings.php';
+                            $roleLocalLink = true;
                         }
                     }
                     if ($link !== '') {
@@ -368,7 +394,7 @@ function role_render(string $role, array $active, string $title, string $subtitl
                         $link .= $separator . 'mark_notification_id=' . (int) $item['notification_id'] . $hash;
                     }
                   ?>
-                  <a class="notification-item" href="<?= e($link !== '' ? app_path($link) : '#') ?>">
+                  <a class="notification-item" href="<?= e($link !== '' ? ($roleLocalLink ? $link : app_path($link)) : '#') ?>">
                     <span class="notification-dot<?= !empty($item['is_read']) ? ' read' : '' ?>" aria-hidden="true"></span>
                     <span class="notification-copy"><strong><?= e($item['title']) ?></strong><small><?= e($item['message']) ?> · <?= e(date('M j, g:i A', strtotime($item['created_at']))) ?></small></span>
                   </a>

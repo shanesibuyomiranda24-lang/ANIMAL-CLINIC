@@ -938,7 +938,25 @@ if (!$c['dbError'] && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && posted
             }, $availability['services']);
             $notice = 'Appointment request for ' . $petNameForNotice . ' (' . implode(', ', $serviceNames) . ') on ' . date('M j, Y g:i A', strtotime($appointmentDate))
                 . '. Payment preference: ' . $paymentTiming . ' via ' . $paymentMethod . '.';
-            $frontDeskUsers = array_merge(notification_role_users($pdo, 'staff'), notification_role_users($pdo, 'admin'));
+            if ($serviceType === 'grooming') {
+              $frontDeskStatement = $pdo->query(
+                "SELECT u.user_id
+                 FROM Users u
+                 WHERE u.status = 'active'
+                   AND (
+                     u.`role` = 'admin'
+                     OR (
+                       u.`role` = 'staff'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM Groomers g WHERE g.user_id = u.user_id
+                       )
+                     )
+                   )"
+              );
+              $frontDeskUsers = $frontDeskStatement->fetchAll(PDO::FETCH_COLUMN);
+            } else {
+              $frontDeskUsers = array_merge(notification_role_users($pdo, 'staff'), notification_role_users($pdo, 'admin'));
+            }
             $staffNotified = notification_send_users(
                 $pdo,
                 $frontDeskUsers,
@@ -948,6 +966,28 @@ if (!$c['dbError'] && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && posted
                 'staff/appointments.php',
                 'appointment_request_staff_' . $appointmentId
             );
+            if ($serviceType === 'grooming' && $assignedGroomer) {
+              $assignedGroomerUser = $pdo->prepare(
+                "SELECT u.user_id
+                 FROM Groomers g
+                 JOIN Users u ON u.user_id = g.user_id
+                 WHERE g.groomer_id = ? AND u.status = 'active'
+                 LIMIT 1"
+              );
+              $assignedGroomerUser->execute([(int) $assignedGroomer['groomer_id']]);
+              $assignedGroomerUserId = (int) $assignedGroomerUser->fetchColumn();
+              if ($assignedGroomerUserId > 0) {
+                $staffNotified += notification_send_users(
+                  $pdo,
+                  [$assignedGroomerUserId],
+                  'appointment',
+                  'New grooming appointment request',
+                  $notice,
+                  'staff/groomer.php',
+                  'appointment_request_staff_' . $appointmentId
+                );
+              }
+            }
             notification_send_users(
                 $pdo,
                 notification_owner_users($pdo, (int) $c['ownerId']),
